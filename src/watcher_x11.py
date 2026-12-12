@@ -13,6 +13,7 @@ import threading
 import time
 from typing import Callable
 
+from src.normalize import MAX_LENGTH
 from src.watcher import ClipboardBusy
 
 log = logging.getLogger(__name__)
@@ -29,27 +30,48 @@ TICK = 0.05
 class X11Clipboard:
     """``sequence()`` and ``read()`` for ClipboardWatcher. Use from one thread only."""
 
-    def __init__(self, watch_primary: Callable[[], bool] = lambda: True):
+    def __init__(
+        self,
+        watch_primary: Callable[[], bool] = lambda: True,
+        source_filter: Callable[[str | None], bool] | None = None,
+    ):
         self._watch_primary = watch_primary
+        self._source_filter = source_filter
         self._display = None
         self._count = 0
-        self._last_selection = None
+        self._pending: set[int] = set()
+        self._started = False
 
     # --- ClipboardWatcher interface -------------------------------------------
 
     def sequence(self) -> int:
         self._ensure_open()
         self._pump()
+        if not self._started:
+            # The watcher's first poll establishes the startup baseline. Do not
+            # deliver an old PRIMARY on the next unrelated CLIPBOARD event.
+            self._pending.clear()
+            self._started = True
         return self._count
 
     def read(self) -> tuple[str | None, str | None]:
         self._ensure_open()
-        selection = self._last_selection
-        if selection is None:
+        if not self._pending:
             return None, None
-        if selection == self._primary:
-            return self._read_primary()
-        return self._read_once(selection)
+        selection = self._clipboard if self._clipboard in self._pending else self._primary
+        # Pop before conversion: events pumped during the read are new work.
+        self._pending.remove(selection)
+        try:
+            if selection == self._primary:
+                return self._read_primary() if self._watch_primary() else (None, None)
+            return self._read_once(selection)
+        except ClipboardBusy:
+            self._pending.add(selection)
+            raise
+        finally:
+            if self._pending:
+                # ClipboardWatcher consumes one result per sequence change.
+                self._count += 1
 
     # --- setup -----------------------------------------------------------------
 
@@ -63,7 +85,7 @@ class X11Clipboard:
         from Xlib import X, display
         from Xlib.ext import xfixes
 
-        # Opened in the watcher thread, which is the only one that touches it.
+        # After startup only the watcher thread uses this connection.
         self._display = display.Display()
         if not self._display.has_extension("XFIXES"):
             raise RuntimeError("the X server has no XFIXES extension")
@@ -76,9 +98,7 @@ class X11Clipboard:
         self._clipboard = atom("CLIPBOARD")
         self._primary = atom("PRIMARY")
         self._utf8 = atom("UTF8_STRING")
-        self._incr = atom("INCR")
         self._property = atom("CLIPBOARD_LINK_OPENER")
-        self._net_wm_pid = atom("_NET_WM_PID")
         for selection in (self._clipboard, self._primary):
             self._display.xfixes_select_selection_input(
                 root, selection, xfixes.XFixesSetSelectionOwnerNotifyMask
@@ -101,12 +121,13 @@ class X11Clipboard:
         return found
 
     def _on_owner_change(self, event) -> None:
-        if not event.owner:
-            return  # selection cleared
-        if event.selection == self._primary and not self._watch_primary():
+        if event.selection not in (self._clipboard, self._primary):
+            return
+        if not event.owner or (event.selection == self._primary and not self._watch_primary()):
+            self._pending.discard(event.selection)
             return
         self._count += 1
-        self._last_selection = event.selection
+        self._pending.add(event.selection)
 
     # --- reading ---------------------------------------------------------------
 
@@ -115,6 +136,8 @@ class X11Clipboard:
         if not owner:
             return None, None
         source = self._owner_exe(owner)
+        if self._source_filter is not None and not self._source_filter(source):
+            return None, source
         text = self._convert(selection)
         if self._owner(selection) != owner:
             raise ClipboardBusy()  # replaced while reading; read the new one next tick
@@ -126,6 +149,8 @@ class X11Clipboard:
             return None, None
         text, source = self._read_once(self._primary)
         for _ in range(STABLE_TRIES):
+            if text is None:
+                return None, source
             self._sleep(STABLE_SECONDS)
             if not self._buttons_up():
                 if not self._wait_for_release():
@@ -153,6 +178,8 @@ class X11Clipboard:
     def _sleep(self, seconds: float) -> None:
         time.sleep(seconds)
         self._pump()
+        if self._clipboard in self._pending:
+            raise ClipboardBusy()  # interrupt a drag or stability wait for an explicit copy
 
     def _owner(self, selection: int) -> int:
         owner = self._display.get_selection_owner(selection)
@@ -169,26 +196,28 @@ class X11Clipboard:
         while notify is None and time.monotonic() < deadline:
             notify = self._pump(
                 lambda e: e.type == X.SelectionNotify and e.requestor.id == self._window.id
+                and e.selection == selection and e.target == self._utf8
             )
             if notify is None:
                 time.sleep(0.01)
-        if notify is None or notify.property == X.NONE:
+        if notify is None or notify.property != self._property:
             return None
-        prop = self._window.get_full_property(self._property, X.AnyPropertyType)
+        # X11 lengths are in four-byte units. This fits MAX_LENGTH Unicode
+        # characters even at four bytes each, without fetching the remainder.
+        prop = self._window.get_property(self._property, self._utf8, 0, MAX_LENGTH)
         self._window.delete_property(self._property)
         self._display.flush()
-        if prop is None or prop.property_type == self._incr:
-            return None  # INCR means hundreds of KB: far beyond a single path
-        value = prop.value
-        if isinstance(value, str):
-            return value
+        if prop is None or prop.property_type != self._utf8 or prop.format != 8 or prop.bytes_after:
+            return None  # includes INCR and truncated properties
         try:
-            return bytes(value).decode("utf-8")
+            text = bytes(prop.value).decode("utf-8")
         except UnicodeDecodeError:
             return None
+        return text if len(text) <= MAX_LENGTH else None
 
     def _owner_exe(self, window: int) -> str | None:
-        pid = self._client_pid(window) or self._window_pid(window)
+        # A client can set _NET_WM_PID to any value. Trust only the X server.
+        pid = self._client_pid(window)
         return exe_name(pid) if pid else None
 
     def _client_pid(self, window: int) -> int | None:
@@ -205,21 +234,9 @@ class X11Clipboard:
             for client in reply.ids:
                 if client.spec.mask == res.LocalClientPIDMask and client.value:
                     return int(client.value[0])
-        except Exception:  # never let the watcher thread die
-            log.exception("X-Resource PID lookup failed")
+        except Exception as error:  # never let the watcher thread die
+            log.error("X-Resource PID lookup failed (%s)", type(error).__name__)
         return None
-
-    def _window_pid(self, window: int) -> int | None:
-        from Xlib import Xatom
-
-        try:
-            prop = self._display.create_resource_object("window", window).get_full_property(
-                self._net_wm_pid, Xatom.CARDINAL
-            )
-        except Exception:
-            log.exception("_NET_WM_PID lookup failed")
-            return None
-        return int(prop.value[0]) if prop is not None and len(prop.value) else None
 
 
 class TrayHostWatch(threading.Thread):

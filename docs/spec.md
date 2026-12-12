@@ -5,32 +5,82 @@ See README.md for behaviour and settings.
 ## Pipeline
 
 ```
-ClipboardWatcher (poll every 200ms: GetClipboardSequenceNumber / X11 XFixes owner-change count)
-  -> Deduper (same text within 2s fires once)
-  -> normalize(text, home) -> Target(path|url, line)      # pure
-  -> source_allowed(owner exe of the clipboard; never the foreground window)
+ClipboardWatcher (poll every 200 ms for a sequence change)
+  -> Handler.accepts_source(owner executable) before requesting text
+  -> bounded read and ownership/sequence check
+  -> Handler.accepts_source(source) with current settings
+  -> normalize(text, home, allow_wrapped_urls=...) -> Target(path|url, line)
   -> decide(target, policy) -> Decision(open|folder|reveal|url|reject)
-  -> plan_launch(decision, vaults) -> LaunchPlan            # pure
-  -> launch(plan)  os.startfile / xdg-open / subprocess.Popen (no shell)
+  -> plan_launch(decision, vaults) -> LaunchPlan(kind, arg)
+  -> Deduper (suppress consecutive identical plans within 2 seconds)
+  -> launch(plan) via os.startfile / xdg-open / subprocess.Popen
 ```
 
-The rules are shared. Only the OS layer differs, chosen by `src/osinfo.IS_WINDOWS`:
-path notation (`normalize`), network check and executable check (`policy`),
-launch (`opener`), settings location and default source apps (`config`),
-clipboard reading (`watcher` / `watcher_x11`) and single instance (`app`).
+## Reading the clipboard
 
-## Modules
+`src/osinfo.py` selects the platform. A paused handler, missing valid policy or
+disallowed owner stops processing before text retrieval. With `source_apps: []`
+the user explicitly allows every owner, including unknown ones. The maximum
+input length is 2,048 Unicode characters. A partial result is discarded.
 
-| Module | Role |
-|---|---|
-| `src/osinfo.py` | `IS_WINDOWS` |
-| `src/normalize.py` | Whole-text match only. Joins wrapped lines, strips wrappers/punctuation, parses `:line`, `#Lline`, `file://`, `~`. Windows: `C:\`, `/c/`, `/mnt/c/`. Linux: absolute POSIX paths; a continuation line starting with `/` is a second item (except after a URL) |
-| `src/policy.py` | UNC and NTFS ADS rejected before any disk access; network check walks components without following links (Windows `network_hop`: drive type + reparse points; Linux `posix_network_hop`: the innermost mount from `/proc/self/mountinfo`, checked before each lstat, network types and all FUSE rejected, unreadable table rejects); realpath + root check (case-insensitive on Windows only); must exist; executable/macro types revealed unless a line number is given (Linux also: exec bit, ELF/PE/`#!` header, non-regular files); source app filter (unknown owner is not trusted) |
-| `src/opener.py` | URL -> shell; folder -> explorer / xdg-open; reveal -> `explorer /select,` / D-Bus `FileManager1.ShowItems`, else the parent folder; line -> `vscode://file/...:N`; `.md` in an Obsidian vault -> `obsidian://open?path=`; else shell. Linux: `.md` in a vault -> Obsidian even with a line, outside -> `gedit [+N]`; `.html`/`.htm`/`.xhtml` without a line -> Chrome by name (no xdg-open fallback). Linux commands only from `/usr/local/bin:/usr/bin:/bin` |
-| `src/config.py` | `%APPDATA%\clipboard_link_opener\config.json` or `$XDG_CONFIG_HOME/clipboard_link_opener/config.json` (created with defaults; strict validation raises ConfigError; `reveal_extensions` is added to the built-in list; Linux adds `watch_primary`), Obsidian vaults from `obsidian.json` (Linux: native, else Flatpak) |
-| `src/watcher.py` | Polling thread over a `sequence` / `reader` pair; Windows reader: text and owner exe read in one clipboard open, retried when busy or when the sequence number moved during the read; never dies on errors |
-| `src/watcher_x11.py` | Linux reader: XFixes `SetSelectionOwnerNotify` on CLIPBOARD and PRIMARY bumps the count; text via `UTF8_STRING` conversion (INCR refused); owner PID through X-Resource, else `_NET_WM_PID`, then `/proc/<pid>/exe`; owner changed during the read -> busy. PRIMARY waits for the mouse buttons to be up and the text to stay the same for 0.5 s. Refuses Wayland sessions |
-| `src/app.py` | Handler (reloads when config.json or obsidian.json changes, keeps the last good policy on ConfigError, dedups only right before launch), single-instance mutex / flock, rotating log, pystray tray (Linux: X11 icon fallback, or no tray) |
+- Windows (`src/watcher.py`) checks the owner and reads `CF_UNICODETEXT` in one
+  clipboard open. It locks the native handle and copies at most 8,194 bytes
+  (UTF-16 pairs and a terminator), bounded by `GlobalSize`. A missing terminator
+  or malformed text invalidates the read. A busy clipboard or sequence change
+  triggers a retry.
+- Linux (`src/watcher_x11.py`) tracks XFixes owner changes separately for
+  CLIPBOARD and PRIMARY. Repeated changes to one selection coalesce. A pending
+  CLIPBOARD takes priority and the remaining selection wakes the next poll.
+  PRIMARY waits for mouse release and 0.5 seconds of stable text. A new explicit
+  copy interrupts that wait. Wayland sessions are refused.
+- X-Resource supplies the owner PID and `/proc/<pid>/exe` supplies the executable
+  name. An unverified window property (`_NET_WM_PID`) cannot authorize a copy.
+  A single `GetProperty` reads up to 2,048 four-byte units of `UTF8_STRING`.
+  INCR, other types, invalid UTF-8 and nonzero `bytes_after` are rejected.
+  If the owner changes during conversion, retry on the next poll.
+
+## Targets and launch plans
+
+- `src/normalize.py` strips wrappers and punctuation, joins wrapped paths and
+  parses `:line`, `#Lline`, `file://` and `~`. HTTP(S) requires a single line
+  unless `allow_wrapped_urls` is true. Multiple recognizable targets are refused.
+  Windows accepts drive, Git Bash and WSL paths. Linux uses absolute POSIX paths.
+- `src/policy.py` rejects UNC and NTFS alternate streams before disk access.
+  Windows checks drives and reparse points before resolving the path. Linux
+  resolves both target and allowed roots against one mount table snapshot.
+  Each component is checked before `lstat`, including symlink targets. A `..`
+  steps up from the resolved directory. Root checks, existence checks, file
+  inspection and launch all use the resulting path. A failed traversal or
+  unreadable mount table blocks the target.
+- For files without a line number, `AUTO_OPEN_EXTENSIONS` lists the only formats
+  eligible for opening (see README). Other formats and `reveal_extensions` are
+  selected in Explorer or via `FileManager1.ShowItems` (fallback on Linux opens
+  the parent directory). Linux also reveals non-regular files, executable bits
+  and ELF, PE or shebang headers.
+- `src/opener.py` routes line numbers through `vscode://file/`. Markdown in an
+  Obsidian vault uses `obsidian://open` unless Windows has a line number. Linux
+  drops the line in Obsidian and uses `gedit [+N]` outside a vault. Linux HTML
+  without a line opens in Chrome or Chromium. Linux commands are looked up
+  only in `/usr/local/bin:/usr/bin:/bin`. Other eligible files and HTTP(S)
+  use the default application.
+- Deduplication compares the launch method and arguments. Different editor
+  lines or handlers can launch immediately. Rejected copies leave the last
+  plan unchanged.
+
+## Settings, logging and build
+
+`src/config.py` creates a missing configuration only at startup, using
+exclusive creation. Invalid or missing settings on reload preserve the last
+valid policy. Without a valid policy the handler opens nothing. Changes to
+the Obsidian vault list are picked up on the next copy.
+
+`src/app.py` manages the single-instance mutex or flock, tray and rotating log.
+Copy records contain the action, reason and source executable. Launch errors
+record the exception class because the message can contain the target.
+
+The Windows build script enters its own directory before installing dependencies.
+PyInstaller writes the executable and spec under `build` and uses
+`build\pyinstaller` for intermediate work. There is no recursive cleanup.
 
 ## Safety notes
 

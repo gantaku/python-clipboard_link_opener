@@ -127,6 +127,45 @@ def test_more_dangerous_types_are_revealed(root, name):
     assert decide(path_target(root / name), make_policy(root)).action == "reveal"
 
 
+@pytest.mark.parametrize(
+    "suffix",
+    [".xlsb", ".XLS", ".doc", ".ppt", ".one", ".iso", ".vhd", ".accdb", ".cer",
+     ".unclassified", "", ".pdf.xlsb"],
+)
+def test_unlisted_formats_are_never_opened_by_association(root, suffix):
+    from src.opener import plan_launch
+
+    path = root / ("document" + suffix)
+    path.write_text("data", encoding="utf-8")
+    result = decide(path_target(path), make_policy(root))
+    assert result.action == "reveal"
+    plan = plan_launch(result, ())
+    assert plan.kind == "reveal" or (plan.kind == "exec" and plan.arg[1] == "/select,")
+
+
+@pytest.mark.parametrize("suffix", [".txt", ".PDF", ".docx", ".xlsx", ".pptx", ".png", ".html"])
+def test_document_formats_open_unless_user_requires_reveal(root, suffix):
+    path = root / ("document" + suffix)
+    path.write_text("data", encoding="utf-8")
+    assert decide(path_target(path), make_policy(root)).action == "open"
+    policy = Policy((root,), reveal_extensions=frozenset({suffix.lower()}))
+    assert decide(path_target(path), policy).action == "reveal"
+
+
+def test_windows_plan_selects_a_binary_workbook_without_using_its_association(root, monkeypatch):
+    import src.opener as opener
+
+    monkeypatch.setattr("src.policy.IS_WINDOWS", True)
+    monkeypatch.setattr(opener, "IS_WINDOWS", True)
+    workbook = root / "report.xlsb"
+    workbook.write_text("sample", encoding="utf-8")
+    result = decide(path_target(workbook), make_policy(root), network_check=lambda _: None)
+    plan = opener.plan_launch(result, ())
+    assert plan.kind == "exec"
+    assert plan.arg[0].lower().endswith("explorer.exe")
+    assert plan.arg[1:] == ("/select,", str(workbook))
+
+
 @windows_only
 def test_link_escaping_root_is_rejected(root, tmp_path):
     import os

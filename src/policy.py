@@ -12,6 +12,14 @@ from typing import Callable, Literal
 from src.normalize import Target
 from src.osinfo import IS_WINDOWS
 
+# File associations are opt-in by format. Everything else (including legacy
+# Office documents, binary workbooks and unknown suffixes) is reveal-only.
+AUTO_OPEN_EXTENSIONS = frozenset({
+    ".txt", ".log", ".md", ".json", ".yaml", ".yml", ".toml",
+    ".pdf", ".docx", ".xlsx", ".pptx", ".html", ".htm", ".xhtml",
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp",
+})
+
 # Opening these through the shell would run them; only reveal them in Explorer.
 DEFAULT_REVEAL_EXTENSIONS = frozenset(
     {
@@ -69,6 +77,7 @@ class Policy:
     source_apps: frozenset[str] = frozenset()
     # Linux: also open what is merely selected (X11 PRIMARY).
     watch_primary: bool = False
+    allow_wrapped_urls: bool = False
 
 
 @dataclass(frozen=True)
@@ -86,7 +95,6 @@ def decide(
     network_check: Callable[[str], str | None] | None = None,
     executable_check: Callable[[str], bool] | None = None,
 ) -> Decision:
-    network_check = network_check or (network_hop if IS_WINDOWS else posix_network_hop)
     executable_check = executable_check or (
         (lambda _path: False) if IS_WINDOWS else posix_looks_executable
     )
@@ -104,17 +112,27 @@ def decide(
         # NTFS alternate data streams ("x.exe::$DATA") hide the real extension.
         return Decision("reject", target, "alternate data streams are not allowed")
 
-    hop = network_check(raw)
-    if hop is not None:
-        # Checked before realpath(): resolving would already contact the server.
-        return Decision("reject", target, hop)
+    if IS_WINDOWS or network_check is not None:
+        hop = (network_check or network_hop)(raw)
+        if hop is not None:
+            return Decision("reject", target, hop)
 
-    resolved = _canonical(raw)
-    if resolved.startswith("\\\\"):
-        return Decision("reject", target, "UNC paths are not allowed")
-    if not any(
-        _is_within(resolved, _canonical(str(root))) for root in policy.allowed_roots
-    ):
+    if IS_WINDOWS:
+        resolved = _canonical(raw)
+        if resolved.startswith("\\\\"):
+            return Decision("reject", target, "UNC paths are not allowed")
+        roots = (_canonical(str(root)) for root in policy.allowed_roots)
+    else:
+        try:
+            mounts = read_mounts()
+        except OSError:
+            return Decision("reject", target, "cannot read the mount table")
+        resolved, reason = _resolve_posix(raw, mounts)
+        if resolved is None:
+            return Decision("reject", target, reason)
+        # Use the same mount snapshot and link semantics for configured roots.
+        roots = (_resolve_posix(str(root), mounts)[0] for root in policy.allowed_roots)
+    if not any(root is not None and _is_within(resolved, root) for root in roots):
         return Decision("reject", target, "outside allowed roots")
     if not exists(resolved):
         return Decision("reject", target, "does not exist")
@@ -122,13 +140,15 @@ def decide(
     clean = Target(kind="path", path=Path(resolved), line=target.line)
     if is_dir(resolved):
         return Decision("folder", clean)
-    # With a line number the file goes to the editor (vscode:// URI), which never runs it.
-    # Windows ignores trailing dots/spaces ("run.bat." runs run.bat).
-    suffix = Path(Path(resolved).name.rstrip(". ")).suffix.lower()
-    if target.line is None and (
-        suffix in policy.reveal_extensions or executable_check(resolved)
-    ):
-        return Decision("reveal", clean, "executable type")
+    # A line number routes the file to an editor, bypassing file associations.
+    if target.line is None:
+        # Windows ignores trailing dots/spaces ("run.bat." runs run.bat).
+        name = clean.path.name.rstrip(". ") if IS_WINDOWS else clean.path.name
+        suffix = Path(name).suffix.lower()
+        if suffix not in AUTO_OPEN_EXTENSIONS:
+            return Decision("reveal", clean, "format not allowed for automatic opening")
+        if suffix in policy.reveal_extensions or executable_check(resolved):
+            return Decision("reveal", clean, "reveal-only file")
     return Decision("open", clean)
 
 
@@ -202,7 +222,7 @@ def _canonical(path: str) -> str:
 
 
 def _is_within(path: str, root: str) -> bool:
-    p, r = os.path.normcase(path), os.path.normcase(root).rstrip("\\/")
+    p, r = os.path.normcase(path), os.path.normcase(root).rstrip(os.sep)
     return p == r or p.startswith(r + os.sep)
 
 
@@ -214,29 +234,36 @@ def posix_network_hop(
     lstat: Callable = os.lstat,
     readlink: Callable[[str], str] = os.readlink,
     mounts: list[tuple[str, str]] | None = None,
-    _depth: int = 0,
 ) -> str | None:
-    """Reason string if reaching ``path`` would touch a network or FUSE mount, else None.
-
-    Each component's mount is checked before lstat() touches it, and links are
-    read with readlink() instead of being followed.
-    """
-    if _depth > MAX_LINK_DEPTH:
-        return "too many links"
-    if path.startswith(("\\\\", "//")):
-        return "network paths are not allowed"
+    """Return a rejection reason if the path cannot be safely traversed."""
     if mounts is None:
         try:
             mounts = read_mounts()
-        except OSError as error:
-            return f"cannot read the mount table: {error}"
+        except OSError:
+            return "cannot read the mount table"
+    _, reason = _resolve_posix(path, mounts, lstat, readlink)
+    return reason or None
+
+
+def _resolve_posix(
+    path: str,
+    mounts: list[tuple[str, str]],
+    lstat: Callable = os.lstat,
+    readlink: Callable[[str], str] = os.readlink,
+    depth: int = 0,
+) -> tuple[str | None, str]:
+    """Return the checked path itself, or (None, reason) on any unsafe step."""
+    if depth > MAX_LINK_DEPTH:
+        return None, "too many links"
+    if path.startswith(("\\\\", "//")):
+        return None, "network paths are not allowed"
     full = path if os.path.isabs(path) else os.path.join(os.getcwd(), path)
     # Not normpath(): "link/.." must be resolved through the link, not lexically.
     parts = [part for part in full.split("/") if part and part != "."]
     current = "/"
     reason = _network_mount(current, mounts)
     if reason:
-        return reason
+        return None, reason
     for index, part in enumerate(parts):
         if part == "..":
             current = os.path.dirname(current)  # current holds no links: its real parent
@@ -244,22 +271,24 @@ def posix_network_hop(
         current = os.path.join(current, part)
         reason = _network_mount(current, mounts)
         if reason:
-            return reason
+            return None, reason
         try:
             mode = lstat(current).st_mode
-        except OSError:
-            return None  # missing; the existence check rejects it later
+        except (OSError, ValueError):
+            return None, "does not exist or cannot be inspected"
         if not stat.S_ISLNK(mode):
+            if index < len(parts) - 1 and not stat.S_ISDIR(mode):
+                return None, "not a directory"
             continue
         try:
             link = readlink(current)
         except OSError:
-            return "unreadable link"
+            return None, "unreadable link"
         if not os.path.isabs(link):
             link = os.path.join(os.path.dirname(current), link)
         remaining = os.path.join(link, *parts[index + 1 :])
-        return posix_network_hop(remaining, lstat, readlink, mounts, _depth + 1)
-    return None
+        return _resolve_posix(remaining, mounts, lstat, readlink, depth + 1)
+    return current, ""
 
 
 def _network_mount(path: str, mounts: list[tuple[str, str]]) -> str | None:

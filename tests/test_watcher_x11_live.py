@@ -32,7 +32,7 @@ d = display.Display()
 w = d.screen().root.create_window(0, 0, 1, 1, 0, X.CopyFromParent)
 sel, utf8, targets = (d.intern_atom(n) for n in (selection_name, "UTF8_STRING", "TARGETS"))
 w.set_selection_owner(sel, X.CurrentTime)
-d.flush()
+d.sync()
 print("owned", flush=True)
 deadline = time.time() + 30
 while time.time() < deadline:
@@ -130,3 +130,28 @@ def test_primary_is_ignored_when_disabled(owners):
     before = clipboard.sequence()
     owners("PRIMARY", "/home/me/b.md")
     assert not wait_for_change(clipboard, before, timeout=1.0)
+
+
+def test_simultaneous_changes_deliver_both_selections_in_priority_order(owners):
+    from src.watcher_x11 import X11Clipboard
+
+    clipboard = X11Clipboard(source_filter=lambda source: source == SOURCE)
+    before = clipboard.sequence()
+    owners("CLIPBOARD", "explicit")
+    owners("PRIMARY", "selected")
+    assert wait_for_change(clipboard, before)
+    first = clipboard.sequence()
+    assert clipboard.read() == ("explicit", SOURCE)
+    assert wait_for_change(clipboard, first)
+    assert clipboard.read() == ("selected", SOURCE)
+    assert clipboard.read() == (None, None)
+
+
+def test_oversize_x11_property_is_discarded_as_a_whole(owners):
+    from src.watcher_x11 import X11Clipboard
+
+    clipboard = X11Clipboard()
+    before = clipboard.sequence()
+    owners("CLIPBOARD", "https://example.com/" + "x" * 10_000)
+    assert wait_for_change(clipboard, before)
+    assert clipboard.read() == (None, SOURCE)

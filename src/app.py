@@ -6,6 +6,7 @@ import logging
 import os
 import sys
 import threading
+from functools import partial
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -21,7 +22,7 @@ from src.normalize import normalize
 from src.opener import launch, plan_launch
 from src.osinfo import IS_WINDOWS
 from src.policy import decide, source_allowed
-from src.watcher import ClipboardWatcher, Deduper
+from src.watcher import ClipboardWatcher, Deduper, read_clipboard
 
 log = logging.getLogger("clipboard_link_opener")
 
@@ -31,7 +32,7 @@ LOCK_NAME = "clipboard_link_opener.lock"
 
 
 class Handler:
-    """Clipboard text -> normalize -> source/policy -> dedup -> launch.
+    """Check the source, normalize text, apply policy, then dedup and launch.
 
     Settings and the Obsidian vault list are reloaded when either file changes.
     An invalid settings file never widens the policy: the last good one stays,
@@ -46,51 +47,57 @@ class Handler:
         self._policy = None
         self._vaults: tuple[Path, ...] = ()
         self.paused = threading.Event()
-        self._reload_if_changed()
+        self._reload_if_changed(initial=True)
 
     def watch_primary(self) -> bool:
         """Linux: whether X11 PRIMARY (selection without an explicit copy) is watched."""
         self._reload_if_changed()
         return self._policy is not None and self._policy.watch_primary
 
-    def __call__(self, text: str, source: str | None = None) -> None:
+    def accepts_source(self, source: str | None) -> bool:
+        """Check before requesting any clipboard data, and again before use."""
         if self.paused.is_set():
-            return
-        target = normalize(text, self._home)
-        if target is None:
-            return
+            return False
         self._reload_if_changed()
-        shown = target.url or str(target.path)
         if self._policy is None:
-            log.warning("ignored (no valid settings yet): %s", shown)
-            return
+            log.warning("ignored (no valid settings yet) from %r", source)
+            return False
         if not source_allowed(source, self._policy):
-            log.info("ignored (copied from %s): %s", source, shown)
+            log.info("ignored (source not allowed) from %r", source)
+            return False
+        return True
+
+    def __call__(self, text: str, source: str | None = None) -> None:
+        if not self.accepts_source(source):
+            return
+        target = normalize(text, self._home, allow_wrapped_urls=self._policy.allow_wrapped_urls)
+        if target is None:
             return
         decision = decide(target, self._policy)
         if decision.action == "reject":
-            log.info("rejected (%s): %s", decision.reason, shown)
+            log.info("rejected (%s) from %r", decision.reason, source)
             return
         plan = plan_launch(decision, self._vaults)
         # Dedup only what is about to open, so an ignored or rejected copy
         # never suppresses the next real one (Codex review #6).
-        if plan is None or not self._dedup.should_fire(shown):
+        if plan is None or not self._dedup.should_fire(plan):
             return
         try:
             launch(plan)
-            log.info("%s (from %s): %s", decision.action, source, shown)
+            log.info("%s from %r", decision.action, source)
         except (OSError, ValueError) as error:
-            log.warning("launch failed for %s: %s", shown, error)
+            # OS errors often include the full file name or signed URL.
+            log.warning("launch failed (%s) from %r", type(error).__name__, source)
 
     def _change_key(self) -> tuple:
         return (_mtime_ns(self._config_path), _mtime_ns(obsidian_config_path()))
 
-    def _reload_if_changed(self) -> None:
+    def _reload_if_changed(self, *, initial: bool = False) -> None:
         before = self._change_key()
         if before == self._loaded_key:
             return
         try:
-            policy = load_config(self._config_path, self._home)
+            policy = load_config(self._config_path, self._home, create=initial)
         except ConfigError as error:
             kept = "keeping the previous settings" if self._policy else "nothing will open"
             log.error("invalid settings (%s); %s", error, kept)
@@ -104,8 +111,8 @@ class Handler:
         self._loaded_key = after if after == before and policy is not None else None
         if policy is not None:
             log.info(
-                "config loaded: roots=%s open_urls=%s sources=%d vaults=%d",
-                [str(r) for r in policy.allowed_roots],
+                "config loaded: roots=%d open_urls=%s sources=%d vaults=%d",
+                len(policy.allowed_roots),
                 policy.open_urls,
                 len(policy.source_apps),
                 len(vaults),
@@ -303,7 +310,8 @@ def main() -> int:
     log.info("start %s", __version__)
     config_path = directory / "config.json"
     handler = Handler(config_path, Path.home())
-    watcher = ClipboardWatcher(handler)
+    reader = partial(read_clipboard, source_filter=handler.accepts_source)
+    watcher = ClipboardWatcher(handler, reader=reader)
     watcher.start()
     try:
         run_tray(handler, watcher, config_path, log_path)
@@ -334,7 +342,9 @@ def main_linux() -> int:
         # The copying app cannot be identified, so nothing is opened at all.
         log.error("not watching: %s", problem)
     else:
-        clipboard = X11Clipboard(watch_primary=handler.watch_primary)
+        clipboard = X11Clipboard(
+            watch_primary=handler.watch_primary, source_filter=handler.accepts_source
+        )
         try:
             # Fail at start rather than logging the same error every poll.
             clipboard.open()

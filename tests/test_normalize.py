@@ -178,10 +178,18 @@ def test_multiple_tokens_on_separate_lines_are_rejected(text):
     assert normalize(text, HOME) is None
 
 
-def test_wrapped_url_is_joined():
-    target = normalize("https://example.com/very/long\n  /path?q=1", HOME)
+@pytest.mark.parametrize("separator", ["\n", "\r\n", "\r", "\u2028", "\x85"])
+def test_multiline_url_is_rejected_by_default(separator):
+    assert normalize("https://example.com/start" + separator + "next123", HOME) is None
+    assert normalize("htt" + separator + "ps://example.com", HOME) is None
+    assert normalize("https://example.com" + separator, HOME) is None
+
+
+def test_wrapped_url_is_joined_only_when_enabled():
+    target = normalize("https://example.com/very/long\n  /path?q=1", HOME, allow_wrapped_urls=True)
     assert target.kind == "url"
     assert target.url == "https://example.com/very/long/path?q=1"
+    assert normalize("https://a\nhttps://b", HOME, allow_wrapped_urls=True) is None
 
 
 @windows_only

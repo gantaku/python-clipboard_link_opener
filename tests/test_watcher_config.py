@@ -92,6 +92,7 @@ def test_broken_config_raises_instead_of_widening(tmp_path):
     "data",
     [
         {"open_urls": "yes"},
+        {"allow_wrapped_urls": "true"},
         {"allowed_roots": "~/x"},
         {"allowed_roots": ["foo"]},
         {"allowed_roots": [""]},

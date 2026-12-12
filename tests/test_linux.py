@@ -79,7 +79,7 @@ def test_continuation_starting_with_slash_is_refused():
 
 
 def test_wrapped_url_may_continue_with_slash():
-    assert normalize("https://example.com/very/long\n  /path?q=1", HOME).url == (
+    assert normalize("https://example.com/very/long\n  /path?q=1", HOME, allow_wrapped_urls=True).url == (
         "https://example.com/very/long/path?q=1"
     )
 
@@ -129,7 +129,42 @@ def test_dotdot_through_link_is_resolved_by_the_link(root, tmp_path):
     (tmp_path / "deep" / "x.md").write_text("x", encoding="utf-8")
     (root / "jump").symlink_to(deep)
     # Lexically this is root/x.md; through the link it is tmp/deep/x.md (outside).
-    assert local_decide(root / "jump" / ".." / "x.md", root).action == "reject"
+    (root / "x.md").write_text("wrong file", encoding="utf-8")
+    touched = []
+    result = local_decide(root / "jump" / ".." / "x.md", root, exists=touched.append)
+    assert (result.action, result.reason) == ("reject", "outside allowed roots")
+    assert touched == []
+
+
+def test_dotdot_opens_only_the_checked_file(root, monkeypatch):
+    deep = root / "sub" / "deep"
+    deep.mkdir()
+    (root / "jump").symlink_to("sub/deep")
+    expected = root / "sub" / "note.md"
+    expected.write_text("correct file", encoding="utf-8")
+    # The lexical alternative is a different file on an unchecked mount.
+    monkeypatch.setattr("src.policy.read_mounts", lambda: LOCAL + [(str(root / "note.md"), "nfs")])
+    touched = []
+
+    def exists(path):
+        touched.append(path)
+        return os.path.exists(path)
+
+    path_target = Target("path", root / "jump" / ".." / "note.md")
+    result = decide(path_target, Policy((root,)), exists=exists)
+    assert result.action == "open" and result.target.path == expected
+    assert touched == [str(expected)]
+    assert plan_launch(result, ()).arg == (str(expected),)
+    monkeypatch.setattr("src.policy.read_mounts", lambda: LOCAL + [(str(expected), "nfs")])
+    result = decide(path_target, Policy((root,)), exists=exists)
+    assert result.action == "reject" and "nfs" in result.reason
+    assert touched == [str(expected)]
+
+
+@pytest.mark.parametrize("component", ["missing", "note.md"])
+def test_dotdot_cannot_erase_an_untraversable_component(root, component):
+    result = local_decide(root / component / ".." / "note.md", root)
+    assert result.action == "reject"
 
 
 @pytest.mark.parametrize(

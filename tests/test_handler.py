@@ -1,10 +1,12 @@
 """Handler: clipboard text -> launch plan, end to end with launch stubbed."""
 
 import json
+import logging
 
 import pytest
 
 import src.app as app
+from src.config import DEFAULT_SOURCE_APPS
 
 from tests.conftest import windows_only
 
@@ -112,3 +114,99 @@ def test_copy_from_terminal_opens(env):
     use_terminal_only(config)
     app.Handler(config, home)("~/knowledge/a.txt", "WindowsTerminal.exe")
     assert len(launched) == 1
+
+
+@pytest.fixture
+def log_file(tmp_path):
+    root = logging.getLogger()
+    previous_level = root.level
+    path = app.setup_logging(tmp_path)
+    handler = root.handlers[-1]
+    try:
+        yield path
+    finally:
+        root.removeHandler(handler)
+        handler.close()
+        root.setLevel(previous_level)
+
+
+def test_log_omits_targets_even_on_rejection_and_launch_error(env, monkeypatch, log_file):
+    home, config, launched = env
+    use_terminal_only(config)
+    handler = app.Handler(config, home)
+    source = "windowsterminal.exe"
+    signed = "https://example.com/?token=private123"
+    handler(signed, "chrome.exe")
+    handler(signed, source)
+    handler("~/knowledge/absent.txt", source)
+
+    def fail(plan):
+        raise OSError(f"cannot open {plan.arg}")
+
+    monkeypatch.setattr(app, "launch", fail)
+    handler("~/knowledge/a.txt", source)
+    config.write_text("{", encoding="utf-8")
+    app.Handler(config, home)(signed, source)
+    assert [p.arg for p in launched] == [signed]
+    log = log_file.read_text(encoding="utf-8")
+    assert "ignored" in log and "rejected" in log and "no valid settings" in log
+    assert "launch failed" in log and source in log
+    for secret in ("example.com", "private123", "knowledge", "absent.txt", "a.txt", str(home)):
+        assert secret not in log
+
+
+def test_dedup_uses_the_line_and_the_launch_method(env):
+    home, config, launched = env
+    (home / "knowledge" / "app.py").write_text("pass", encoding="utf-8")
+    handler = app.Handler(config, home)
+    for suffix in (":42", ":43", "#L43", ""):
+        handler("~/knowledge/app.py" + suffix)
+    assert len(launched) == 3
+    assert launched[0].arg.endswith(":42")
+    assert launched[1].arg.endswith(":43")
+    assert launched[2].kind in ("exec", "reveal")
+
+
+def test_missing_config_on_reload_keeps_restrictions_and_recovers(env):
+    home, config, launched = env
+    source = DEFAULT_SOURCE_APPS[0]
+    (home / "private.txt").write_text("x", encoding="utf-8")
+    config.write_text(json.dumps({"open_urls": False, "allowed_roots": ["~/knowledge"]}))
+    handler = app.Handler(config, home)
+    saved = config.with_suffix(".saved")
+    config.rename(saved)
+    handler("https://example.com", source)
+    handler("~/private.txt", source)
+    handler("~/knowledge/a.txt", source)
+    assert not config.exists()
+    assert [p.arg for p in launched] == [str(home / "knowledge" / "a.txt")]
+    config.write_text('{"open_urls": true}', encoding="utf-8")
+    handler("https://example.com", source)
+    assert launched[-1].arg == "https://example.com"
+
+
+def test_broken_initial_config_is_not_recreated_on_reload(env):
+    home, config, launched = env
+    config.write_text("{", encoding="utf-8")
+    handler = app.Handler(config, home)
+    config.rename(config.with_suffix(".saved"))
+    handler("https://example.com", DEFAULT_SOURCE_APPS[0])
+    assert not config.exists() and not launched
+
+
+def test_failed_initial_creation_opens_nothing(env):
+    home, config, launched = env
+    # A regular file blocks directory creation even when tests run as root.
+    handler = app.Handler(config / "nested.json", home)
+    handler("https://example.com", DEFAULT_SOURCE_APPS[0])
+    assert not launched
+
+
+def test_url_wrapping_requires_explicit_opt_in(env):
+    home, config, launched = env
+    text = "https://example.com/\nnext123"
+    app.Handler(config, home)(text)
+    assert not launched
+    config.write_text('{"source_apps": [], "allow_wrapped_urls": true}', encoding="utf-8")
+    app.Handler(config, home)(text)
+    assert [p.arg for p in launched] == ["https://example.com/next123"]

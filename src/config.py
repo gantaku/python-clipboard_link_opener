@@ -61,6 +61,7 @@ class ConfigError(ValueError):
 def default_settings() -> dict:
     settings = {
         "open_urls": True,
+        "allow_wrapped_urls": False,
         "allowed_roots": list(DEFAULT_ROOTS),
         "source_apps": list(DEFAULT_SOURCE_APPS),
         # Added to the built-in list, which always applies.
@@ -72,13 +73,13 @@ def default_settings() -> dict:
     return settings
 
 
-def load_config(path: Path, home: Path) -> Policy:
+def load_config(path: Path, home: Path, *, create: bool = True) -> Policy:
     """Strict: any invalid value raises ConfigError instead of falling back to a wider default."""
-    data = _read_or_create(path)
+    data = _read_config(path, create=create)
     defaults = default_settings()
     settings = {key: data.get(key, value) for key, value in defaults.items()}
 
-    for key in ("open_urls", "watch_primary"):
+    for key in ("open_urls", "allow_wrapped_urls", "watch_primary"):
         if key in settings and not isinstance(settings[key], bool):
             raise ConfigError(f"{key} must be true or false")
     for key in ("allowed_roots", "source_apps", "reveal_extensions"):
@@ -92,6 +93,7 @@ def load_config(path: Path, home: Path) -> Policy:
     return Policy(
         allowed_roots=roots,
         open_urls=settings["open_urls"],
+        allow_wrapped_urls=settings["allow_wrapped_urls"],
         reveal_extensions=BUILTIN_REVEAL_EXTENSIONS | {e.lower() for e in settings["reveal_extensions"]},
         source_apps=frozenset(a.lower() for a in settings["source_apps"]),
         watch_primary=settings.get("watch_primary", False),
@@ -105,25 +107,23 @@ def load_obsidian_vaults(path: Path) -> tuple[Path, ...]:
             Path(v["path"]) for v in data.get("vaults", {}).values() if "path" in v
         )
     except (OSError, ValueError, AttributeError, TypeError) as error:
-        log.info("obsidian vaults unavailable: %s", error)
+        log.info("obsidian vaults unavailable (%s)", type(error).__name__)
         return ()
 
 
-def _read_or_create(path: Path) -> dict:
-    if not path.exists():
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(
-                json.dumps(default_settings(), indent=2, ensure_ascii=False),
-                encoding="utf-8",
-            )
-        except OSError as error:
-            log.warning("config: cannot create %s: %s", path, error)
-        return {}
+def _read_config(path: Path, *, create: bool) -> dict:
     try:
+        if create and not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            # A concurrent save must never be overwritten with defaults.
+            try:
+                with path.open("x", encoding="utf-8") as file:
+                    json.dump(default_settings(), file, indent=2, ensure_ascii=False)
+            except FileExistsError:
+                pass
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
-        raise ConfigError(f"cannot read {path}: {error}") from error
+        raise ConfigError(f"cannot load settings ({type(error).__name__})") from error
     if not isinstance(data, dict):
         raise ConfigError("the settings file must be a JSON object")
     return data

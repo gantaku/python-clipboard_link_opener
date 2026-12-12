@@ -1,11 +1,14 @@
 """read_clipboard with fake Win32 modules: retries, busy and change-during-read."""
 
+import ctypes
 import sys
 import types
+from unittest.mock import Mock
 
 import pytest
 
 import src.watcher as watcher
+from src.normalize import MAX_LENGTH
 
 CF_UNICODETEXT = 13
 
@@ -43,8 +46,8 @@ class FakeWin32:
     def GetClipboardData(self, fmt):
         if self.data_failures:
             self.data_failures -= 1
-            raise FakeError("closed under us")
-        return self.text
+            return 0
+        return 123
 
 
 @pytest.fixture
@@ -56,8 +59,17 @@ def fake(monkeypatch):
             OpenClipboard=win.OpenClipboard,
             CloseClipboard=win.CloseClipboard,
             IsClipboardFormatAvailable=win.IsClipboardFormatAvailable,
-            GetClipboardData=win.GetClipboardData,
+            GetClipboardData=Mock(return_value=win.text),
         )
+        win.user32 = Mock()
+        win.user32.GetClipboardData.side_effect = win.GetClipboardData
+        win.kernel32 = Mock()
+        data = ((win.text or "") + "\0").encode("utf-16-le")
+        win.buffer = ctypes.create_string_buffer(data)
+        win.kernel32.GlobalSize.return_value = len(data)
+        win.kernel32.GlobalLock.return_value = ctypes.addressof(win.buffer)
+        libs = types.SimpleNamespace(user32=win.user32, kernel32=win.kernel32)
+        monkeypatch.setattr(ctypes, "windll", libs, raising=False)
         monkeypatch.setitem(sys.modules, "win32clipboard", clip)
         monkeypatch.setitem(
             sys.modules,
@@ -117,3 +129,46 @@ def test_sequence_number_uses_win32(fake):
     win = fake(seq_steps=[7])
     assert watcher.sequence_number() == 7
     assert win.seq == 7
+
+
+def test_disallowed_source_is_skipped_before_requesting_text(fake):
+    win = fake()
+    assert watcher.read_clipboard(source_filter=lambda app: app == "code.exe") == (
+        None, "windowsterminal.exe"
+    )
+    win.user32.GetClipboardData.assert_not_called()
+    sys.modules["win32clipboard"].GetClipboardData.assert_not_called()
+    assert win.closed == 1
+
+
+@pytest.mark.parametrize("unit", ["x", "日", "😀"])
+def test_unicode_text_length_boundary(fake, unit):
+    text = unit * MAX_LENGTH
+    win = fake(text=text)
+    assert watcher.read_clipboard()[0] == text
+    win.kernel32.GlobalUnlock.assert_called_once_with(123)
+    fake(text=text + "x")
+    assert watcher.read_clipboard()[0] is None
+
+
+def test_long_text_is_never_copied_in_full_or_truncated(fake, monkeypatch):
+    win = fake(text="a" * 100_000)
+    original = ctypes.string_at
+    lengths = []
+
+    def bounded(address, size):
+        lengths.append(size)
+        assert 0 < size <= 4 * MAX_LENGTH + 2
+        return original(address, size)
+
+    monkeypatch.setattr(ctypes, "string_at", bounded)
+    assert watcher.read_clipboard()[0] is None
+    assert lengths == [4 * MAX_LENGTH + 2]
+    win.kernel32.GlobalUnlock.assert_called_once_with(123)
+
+
+def test_unterminated_text_is_rejected(fake):
+    win = fake(text="hello")
+    win.kernel32.GlobalSize.return_value = 10
+    assert watcher.read_clipboard()[0] is None
+    win.kernel32.GlobalUnlock.assert_called_once_with(123)

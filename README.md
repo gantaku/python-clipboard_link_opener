@@ -12,27 +12,29 @@ Copy a path (or select it in Windows Terminal) and it opens:
 
 | Copied text | Opens with |
 |---|---|
-| `https://…` / `http://…` | Default browser |
+| Single-line `https://…` / `http://…` | Default browser |
 | A folder | Explorer |
 | `app.py:42`, `app.py:42:7`, `app.py#L42` | VS Code at that line (`vscode://` URI) |
 | `.md` inside an Obsidian vault | Obsidian |
-| Executables / scripts / macro documents (`.exe .bat .ps1 .py .lnk .docm …`) | **Not opened** — Explorer shows the file selected |
-| Any other file | Default app |
+| Text and data (`.txt .log .md .json .yaml .yml .toml`) | Default app |
+| Documents and web pages (`.pdf .docx .xlsx .pptx .html .htm .xhtml`) | Default app |
+| Images (`.png .jpg .jpeg .gif .webp .bmp`) | Default app |
+| Any other file without a line number, including `.py .lnk .docm .xlsb .xls .doc .ppt .one .iso .vhd .accdb .cer` and files without an extension | Explorer selects the file without opening it |
 
 Accepted notations: `C:\…`, `C:/…`, `~/…`, `/c/…` (Git Bash), `/mnt/c/…` (WSL), `file:///C:/…`.
-Surrounding backticks, quotes, brackets and trailing punctuation are stripped, and paths hard-wrapped by the terminal are joined.
+Surrounding backticks, quotes, brackets and trailing punctuation are stripped. Paths hard-wrapped by the terminal are joined. By default an HTTP(S) URL must contain no line breaks, including a trailing newline.
 
 ## Safety
 
 Opening whatever lands on the clipboard is risky, so it is deliberately narrow:
 
-- **Whole-text match only.** Selecting a sentence that contains a path does nothing.
-- **Source app filter.** The copying app is read from the clipboard owner in the same step as the text. Only copies from terminals and editors count (Windows Terminal, conhost, WezTerm, Alacritty, mintty, Tabby, VS Code, Cursor, Windsurf, Claude). Copying a link in a browser or chat app to paste elsewhere does not open it, and a copy whose owner is unknown is ignored.
+- **Whole-text match only.** The reader accepts up to 2,048 characters. Longer inputs are discarded in full. Selecting a sentence that contains a path does nothing.
+- **Source app filter.** The owner is checked before requesting text. By default only terminals and editors count (Windows Terminal, conhost, WezTerm, Alacritty, mintty, Tabby, VS Code, Cursor, Windsurf, Claude). Copies from browsers, chat apps and unknown owners are skipped.
 - **Allowed roots.** Paths must exist under an allowed folder (default: your user profile). `..` and junctions/symlinks are resolved before the check.
-- **No network access.** Mapped network drives and links that lead to a share are rejected by reading the links themselves, before anything follows them.
-- **Never runs anything.** Executable, script and macro types are only revealed in Explorer. NTFS alternate data streams (`x.exe::$DATA`) and UNC paths (`\\server\share`, which can leak NTLM credentials) are rejected without touching them.
+- **Local paths only.** Mapped network drives and links that lead to a share are rejected by reading the links themselves, before anything follows them. NTFS alternate data streams (`x.exe::$DATA`) and UNC paths (`\\server\share`) are rejected without touching them.
+- **File types.** Both platforms limit automatic opening to the extensions in the table. A line suffix sends a file to an editor. File extensions alone cannot establish that a document is safe.
 - **No shell.** Explorer is started by absolute path, VS Code through a URI (`code.cmd` would re-parse arguments).
-- Content already on the clipboard at startup is ignored, and the same text copied repeatedly within 2 seconds opens once.
+- Content already on the clipboard at startup is ignored. Consecutive copies that produce the same launch command within 2 seconds open once. Copying `app.py:42` and then `app.py:43` jumps to both lines.
 
 ## Install
 
@@ -48,6 +50,7 @@ Tray menu: Pause / Open settings / Open log / Quit.
 ```json
 {
   "open_urls": true,
+  "allow_wrapped_urls": false,
   "allowed_roots": ["~"],
   "source_apps": ["windowsterminal.exe", "code.exe", "..."],
   "reveal_extensions": []
@@ -57,13 +60,14 @@ Tray menu: Pause / Open settings / Open log / Quit.
 | Key | Meaning |
 |---|---|
 | `open_urls` | `false` to stop opening http(s) links |
+| `allow_wrapped_urls` | Only set to `true` if you need to rejoin wrapped URLs. Text on the next line can become part of the URL sent to the site |
 | `allowed_roots` | Folders paths must be under (`~` = user profile) |
-| `source_apps` | Exe names a copy must come from. `[]` = any app |
-| `reveal_extensions` | Extra types to only reveal. The built-in list always applies |
+| `source_apps` | Allowed executable names. `[]` allows any app, including unknown owners |
+| `reveal_extensions` | Extra extensions to reveal only, e.g. `[".pdf"]`. This setting cannot enable an unlisted format |
 
-An invalid file (bad JSON, wrong type, relative root) never widens the rules: the last valid settings stay in effect, and if there were none yet, nothing opens until the file is fixed. The reason is written to the log.
+The app creates defaults only at startup if the settings file is missing. If the file disappears while running or contains invalid settings, the last valid settings stay in effect until a valid file is available. If no valid settings have been read, nothing opens.
 
-The log (`%APPDATA%\clipboard_link_opener\app.log`) records what was opened or rejected and why.
+The log (`%APPDATA%\clipboard_link_opener\app.log`) records the action, reason and source app. It omits copied URLs and paths. Logs from older versions may still contain them.
 
 ## Build / test
 
@@ -75,14 +79,14 @@ python -m pytest -q
 build.bat
 ```
 
-Optional tests that use the real clipboard (they overwrite it; only plain text is restored):
+Optional tests overwrite the real clipboard. Only plain text within the size limit can be restored.
 
 ```cmd
 set CLO_LIVE_CLIPBOARD=1
 python -m pytest -q tests/test_watcher_live.py
 ```
 
-`build.bat` produces `build\clipboard_link_opener.exe` (PyInstaller). `pythonw run.py` runs it without building.
+`build.bat` switches to its own directory first. PyInstaller writes `build\clipboard_link_opener.exe` and keeps its intermediate files under `build`. The batch file leaves the caller's build and dist folders alone. `pythonw run.py` runs the app without building.
 
 ## Linux
 
@@ -93,11 +97,11 @@ What differs from Windows:
 | | Linux |
 |---|---|
 | Notations | `~/…`, `/home/…`, `file:///…` (`/c/…` and `/mnt/c/…` are ordinary paths, `C:\…` is not a path). File names containing `:` are not opened (the Windows stream guard is kept) |
-| What is watched | CLIPBOARD (Ctrl+Shift+C) and PRIMARY (just selecting). PRIMARY is read only after the mouse buttons are up and the text has stayed the same for 0.5 s, so a half-finished drag never opens. `watch_primary: false` turns it off |
-| Source app | The selection owner's process, found through the X-Resource extension (falling back to `_NET_WM_PID`), by the name of `/proc/<pid>/exe`: `gnome-terminal-server`, `wezterm-gui`, `kitty`, `code`, … Unknown owners are ignored. Terminals written in Python (Terminator, Guake) cannot be told apart from other Python programs and are not in the default list |
+| What is watched | CLIPBOARD (Ctrl+Shift+C) and PRIMARY (selection) are tracked separately. If both change, CLIPBOARD goes first. PRIMARY waits for mouse release and 0.5 s of stable text. `watch_primary: false` turns it off |
+| Source app | With source filtering enabled, X-Resource must supply the owner's PID. If it cannot, the copy is ignored. The name comes from `/proc/<pid>/exe` (`gnome-terminal-server`, `wezterm-gui`, `kitty`, `code`, …). Terminals written in Python share an interpreter with other Python programs and are excluded by default |
 | Opens with | `xdg-open` (default app, browser, `vscode://`, `obsidian://`). Exceptions: `.html` / `.htm` / `.xhtml` go to Chrome by name (`google-chrome`, else Chromium; never the text/html default). `.md` never goes to VS Code: inside a vault Obsidian (a line number is dropped), outside `gedit` (at the line) |
 | Reveal only | The Windows list plus `.desktop .AppImage .sh .run .deb .rpm .snap .flatpakref …`, any file with an execute bit, and ELF / PE / `#!` files. They are selected in the file manager (`org.freedesktop.FileManager1.ShowItems`), or their folder is opened |
-| Network | Paths are walked component by component against `/proc/self/mountinfo`; NFS, SMB/CIFS, autofs, 9p and every FUSE mount (sshfs, rclone, gvfs, …) are rejected before they are touched, including through symlinks |
+| Network | Paths are walked component by component against `/proc/self/mountinfo`. NFS, SMB/CIFS, autofs, 9p and FUSE are rejected before access. A `..` after a symlink uses the link target's parent. The checked path is used for opening |
 | Settings / log | `$XDG_CONFIG_HOME/clipboard_link_opener/` (usually `~/.config/clipboard_link_opener/`) |
 | Single instance | `flock` on `$XDG_RUNTIME_DIR/clipboard_link_opener.lock` |
 | Tray | pystray (AppIndicator when its GObject bindings are installed, otherwise a plain X11 tray icon). Without any tray the app keeps working in the background |
@@ -127,19 +131,22 @@ MIT
 
 コピーしたローカルファイルのパスや URL を、貼り付けずにそのまま開く Windows 常駐ツールです。Claude Code などの AI コーディングツールがターミナルに平文で出すパスを、Windows Terminal で選択する（`copyOnSelect` で自動的にコピーされる）だけで開けます。
 
-- 開くのは、コピーした文字全体が 1 つのパスか URL のときだけです。
-- 対象はターミナルとエディタでコピーしたものだけで、ブラウザやチャットアプリでのコピーは無視します。
+- コピー全体が 2,048 文字以内のパスか URL のときに開きます。URL は末尾も含めて改行のないものが対象です。`allow_wrapped_urls: true` にすると折り返しを連結します。次の行の文字もアクセス先に送られることがあるので注意してください。パスの折り返しは従来どおり連結します。
+- 本文を読む前にコピー元を確認します。既定ではターミナルとエディタが対象です。`source_apps` を空配列にすると、コピー元が不明な場合も許可します。
 - 存在するパスで、許可したフォルダの下にあるものだけを開きます。
-- 実行ファイル・スクリプト・マクロ付き文書は開かず、Explorer で選択して見せるだけです。
+- 自動で開くのは冒頭の表にある文書・画像などに限ります。行番号のない `.xlsb`・`.xls`・`.doc`・`.ppt`、実行ファイルや未分類の形式は選択表示します。`reveal_extensions` で選択表示する形式を追加できます。
+- 2 秒以内に同じ起動方法・引数が続いたときだけ重複を省きます。同じファイルの別の行には続けて移動できます。
 - ネットワークドライブや、共有フォルダにつながるリンクは開きません（リンクをたどる前に判定します）。
-- 設定ファイルが壊れていても許可範囲は広がりません（直前の正しい設定を使い続けます）。
+- 既定設定の作成は起動時に限ります。稼働中に設定ファイルが消えたり壊れたりした場合は直前の有効な設定を使い、有効な設定を一度も読めていない場合は何も開きません。
+- ログには処理結果・理由・コピー元を記録します。コピーした URL とパスは記録しません。旧版のログはそのまま残ります。
 - 設定は `%APPDATA%\clipboard_link_opener\config.json` にあり、URL を開かないようにするなら `open_urls: false` にします。
 
 ### Linux
 
 - X11 のセッションで動きます（Ubuntu 22.04 / GNOME で確認）。Wayland では、どのアプリがコピーしたか分からないので、何も開かずに止まります。
 - ターミナルで選択するだけ（PRIMARY）でも開きます。マウスのボタンが離れ、同じ文字が 0.5 秒続いてから読むので、ドラッグの途中で開くことはありません。止めるなら `watch_primary: false` にします。
-- コピー元は、クリップボードを持つプロセスの実行ファイル名（`gnome-terminal-server`、`wezterm-gui`、`code` など）で判定します。
+- 明示コピー（CLIPBOARD）とマウス選択が同時に届くと、明示コピーから順に両方を処理します。
+- コピー元の制限中は、X-Resource で所有者の PID を確認できた場合に実行ファイル名（`gnome-terminal-server`、`wezterm-gui`、`code` など）を照合します。確認できないコピーは無視します。
 - 実行権限の付いたファイル、`.desktop`・`.sh`・AppImage などは開かず、ファイルマネージャで選択して見せるだけです。
 - NFS・SMB・sshfs などのネットワーク上の場所や FUSE のマウントは、シンボリックリンクの先にあっても、触る前に拒否します。
 - 設定とログは `~/.config/clipboard_link_opener/` にあります。`scripts/install-linux.sh` を実行すると、ログイン時に自動で起動するよう登録されます。

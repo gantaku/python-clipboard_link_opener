@@ -1,45 +1,46 @@
 @echo off
+setlocal
+pushd "%~dp0" || exit /b 1
+
 echo ========================================
 echo Clipboard Link Opener - Build Script
 echo ========================================
 echo.
 
-echo [1/3] Installing dependencies...
-pip install -r requirements.txt
-if %errorlevel% neq 0 (
+echo [1/2] Installing dependencies...
+python -m pip install -r requirements.txt
+if errorlevel 1 (
     echo ERROR: Failed to install dependencies
-    pause
-    exit /b 1
+    goto failed
 )
 echo.
 
-echo [2/3] Cleaning old build files...
-if exist build rmdir /s /q build
-if exist dist rmdir /s /q dist
-echo.
-
-echo [3/3] Building exe file...
-pyinstaller ^
+echo [2/2] Building exe file...
+python -m PyInstaller ^
     --onefile ^
     --windowed ^
     --name clipboard_link_opener ^
     --distpath build ^
+    --workpath build\pyinstaller ^
+    --specpath build ^
     --hidden-import pystray._win32 ^
     --noconfirm ^
     run.py
-if %errorlevel% neq 0 (
+if errorlevel 1 (
     echo ERROR: Build failed
-    pause
-    exit /b 1
+    goto failed
 )
 echo.
 
-if exist build\clipboard_link_opener.exe (
-    echo SUCCESS: build\clipboard_link_opener.exe
-) else (
+if not exist build\clipboard_link_opener.exe (
     echo ERROR: exe file was not generated
-    pause
-    exit /b 1
+    goto failed
 )
+echo SUCCESS: build\clipboard_link_opener.exe
+popd
+exit /b 0
 
-if exist clipboard_link_opener.spec del /q clipboard_link_opener.spec
+:failed
+popd
+pause
+exit /b 1

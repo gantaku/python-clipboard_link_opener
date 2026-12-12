@@ -49,7 +49,7 @@ class Target:
     url: str | None = None
 
 
-def normalize(text: str | None, home: Path) -> Target | None:
+def normalize(text: str | None, home: Path, *, allow_wrapped_urls: bool = False) -> Target | None:
     """Return a Target when the whole text is a single path or URL, else None."""
     if not text or len(text) > MAX_LENGTH:
         return None
@@ -57,6 +57,9 @@ def normalize(text: str | None, home: Path) -> Target | None:
     if not candidate:
         return None
     if _URL_RE.match(candidate):
+        # Check the original input, including a break inside the scheme.
+        if not allow_wrapped_urls and text.splitlines() != [text]:
+            return None
         return Target(kind="url", url=candidate)
     if candidate.lower().startswith("file:"):
         # The line comes only from the URI fragment; a decoded "%23L10" is part of the name.

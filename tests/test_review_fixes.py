@@ -11,12 +11,22 @@ import pytest
 import src.app as app
 from src.normalize import normalize
 from src.policy import DRIVE_FIXED, DRIVE_REMOTE, network_hop
-from src.watcher import ClipboardBusy, ClipboardWatcher, Deduper
+from src.watcher import ClipboardBusy, ClipboardWatcher
 
 from tests.conftest import windows_only
 
 HOME = Path(r"C:\Users\me")
 REPARSE = 0x400
+
+
+def test_windows_build_is_anchored_and_does_not_remove_directories():
+    batch = (Path(__file__).resolve().parents[1] / "build.bat").read_text(encoding="ascii").lower()
+    guard = 'pushd "%~dp0" || exit /b 1'
+    assert batch.index(guard) < batch.index("pip install") < batch.index("pyinstaller")
+    assert "popd" in batch
+    assert "--distpath build" in batch
+    assert "--workpath build\\pyinstaller" in batch
+    assert not any(command in batch for command in ("rmdir ", "rd /", "del "))
 
 
 # --- #1 network links are rejected before anything follows them -------------
@@ -169,8 +179,8 @@ def test_change_during_load_is_reloaded_next_time(env, monkeypatch):
     real_load = app.load_config
     calls = []
 
-    def racing_load(path, h):
-        policy = real_load(path, h)
+    def racing_load(path, h, **kwargs):
+        policy = real_load(path, h, **kwargs)
         if not calls:
             # Saved again while the first load was running.
             write(
@@ -196,7 +206,6 @@ def test_new_obsidian_vault_is_picked_up(env):
     handler("~/work/n.md")
     assert not str(launched[-1].arg).startswith("obsidian://")
     write(obsidian, {"vaults": {"v": {"path": str(home / "work")}}}, bump=5)
-    handler._dedup = Deduper(window=0)  # same path again right away
     handler("~/work/n.md")
     assert launched[-1].arg.startswith("obsidian://")
 
