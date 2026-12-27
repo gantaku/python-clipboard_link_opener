@@ -210,3 +210,37 @@ def test_url_wrapping_requires_explicit_opt_in(env):
     config.write_text('{"source_apps": [], "allow_wrapped_urls": true}', encoding="utf-8")
     app.Handler(config, home)(text)
     assert [p.arg for p in launched] == ["https://example.com/next123"]
+
+
+def test_notice_groups_rejections_without_copied_paths(env):
+    home, config, launched = env
+    handler = app.Handler(config, home)
+    secret = home / "private-identity.txt"
+    secret.touch()
+    handler(str(secret))
+    handler(str(secret))
+    assert "allowed_roots" in handler.recent_notice()
+    assert "2件" in handler.recent_notice()
+    assert "private" not in handler.recent_notice()
+    handler("~/knowledge/a.txt")
+    handler("~/knowledge/a.txt")
+    assert len(launched) == 1
+    assert "重複" in handler.recent_notice()
+    assert "allowed_roots" in handler.recent_notice()
+
+
+def test_tray_reason_action_with_and_without_notifications(env):
+    from unittest.mock import MagicMock
+    home, config, _ = env
+    tray = MagicMock()
+    handler = app.Handler(config, home)
+    handler("~/knowledge/missing.txt")
+    app.run_tray(handler, None, config, home / "app.log", pystray=tray)
+    reason = tray.MenuItem.call_args_list[1].args[1]
+    icon = MagicMock(HAS_NOTIFICATION=True)
+    reason(icon, None)
+    assert "見つかりません" in icon.notify.call_args.args[0]
+    icon.HAS_NOTIFICATION = False
+    reason(icon, None)
+    assert "見つかりません" in icon.title
+    assert "missing.txt" not in icon.title

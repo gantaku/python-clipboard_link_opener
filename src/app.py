@@ -43,11 +43,25 @@ class Handler:
         self._config_path = config_path
         self._home = home
         self._dedup = Deduper()
+        self._notice_lock = threading.Lock()
+        self._notices: dict[str, int] = {}
         self._loaded_key: tuple | None = None
         self._policy = None
         self._vaults: tuple[Path, ...] = ()
         self.paused = threading.Event()
         self._reload_if_changed(initial=True)
+
+    def _remember(self, category: str) -> None:
+        # Only fixed labels enter the tray; never retain copied text or OS errors.
+        with self._notice_lock:
+            self._notices[category] = self._notices.pop(category, 0) + 1
+            if len(self._notices) > 3:
+                self._notices.pop(next(iter(self._notices)))
+
+    def recent_notice(self) -> str:
+        with self._notice_lock:
+            return " / ".join(f"{key} {count}件" for key, count in
+                              reversed(self._notices.items())) or "該当なし"
 
     def watch_primary(self) -> bool:
         """Linux: whether X11 PRIMARY (selection without an explicit copy) is watched."""
@@ -60,9 +74,11 @@ class Handler:
             return False
         self._reload_if_changed()
         if self._policy is None:
+            self._remember("設定ファイルの読み込み失敗")
             log.warning("ignored (no valid settings yet) from %r", source)
             return False
         if not source_allowed(source, self._policy):
+            self._remember("許可外のアプリ（source_apps）")
             log.info("ignored (source not allowed) from %r", source)
             return False
         return True
@@ -75,18 +91,28 @@ class Handler:
             return
         decision = decide(target, self._policy)
         if decision.action == "reject":
+            self._remember({
+                "outside allowed roots": "許可外の場所（allowed_roots）",
+                "url opening is disabled": "URL無効（open_urls）",
+                "does not exist": "ファイルが見つかりません",
+            }.get(decision.reason, "安全上の制限"))
             log.info("rejected (%s) from %r", decision.reason, source)
             return
         plan = plan_launch(decision, self._vaults)
         # Dedup only what is about to open, so an ignored or rejected copy
         # never suppresses the next real one (Codex review #6).
-        if plan is None or not self._dedup.should_fire(plan):
+        if plan is None:
+            self._remember("起動先が未設定")
+            return
+        if not self._dedup.should_fire(plan):
+            self._remember("重複コピー")
             return
         try:
             launch(plan)
             log.info("%s from %r", decision.action, source)
         except (OSError, ValueError) as error:
             # OS errors often include the full file name or signed URL.
+            self._remember("関連アプリの起動失敗")
             log.warning("launch failed (%s) from %r", type(error).__name__, source)
 
     def _change_key(self) -> tuple:
@@ -252,9 +278,19 @@ def run_tray(
             watcher.stop()
         icon.stop()
 
+    def show_reasons(icon, _item):
+        if getattr(icon, "HAS_NOTIFICATION", False):
+            icon.notify(handler.recent_notice(), "直近の理由（種類別）")
+        else:
+            icon.title = f"{title} — {handler.recent_notice()}"
+
     menu = pystray.Menu(
         pystray.MenuItem(
             "一時停止", toggle_pause, checked=lambda _item: handler.paused.is_set()
+        ),
+        pystray.MenuItem(
+            "直近に開かなかった理由を確認",
+            show_reasons,
         ),
         pystray.MenuItem("設定ファイルを開く", open_file(config_path)),
         pystray.MenuItem("ログを開く", open_file(log_path)),
