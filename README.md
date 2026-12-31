@@ -65,7 +65,7 @@ Tray menu: Pause / Open settings / Open log / Quit.
 | `source_apps` | Allowed executable names. `[]` allows any app, including unknown owners |
 | `reveal_extensions` | Extra extensions to reveal only, e.g. `[".pdf"]`. This setting cannot enable an unlisted format |
 
-The app creates defaults only at startup if the settings file is missing. If the file disappears while running or contains invalid settings, the last valid settings stay in effect until a valid file is available. If no valid settings have been read, nothing opens.
+The app creates defaults only at startup if the settings file is missing. If the file disappears or contains invalid settings, automatic opening stops until a valid file is saved. While paused, use the tray to allow one launch within the next 60 seconds.
 
 The log (`%APPDATA%\clipboard_link_opener\app.log`) records the action, reason and source app. It omits copied URLs and paths. Logs from older versions may still contain them.
 
@@ -137,7 +137,7 @@ MIT
 - 自動で開くのは冒頭の表にある文書・画像などに限ります。行番号のない `.xlsb`・`.xls`・`.doc`・`.ppt`、実行ファイルや未分類の形式は選択表示します。`reveal_extensions` で選択表示する形式を追加できます。
 - 2 秒以内に同じ起動方法・引数が続いたときだけ重複を省きます。同じファイルの別の行には続けて移動できます。
 - ネットワークドライブや、共有フォルダにつながるリンクは開きません（リンクをたどる前に判定します）。
-- 既定設定の作成は起動時に限ります。稼働中に設定ファイルが消えたり壊れたりした場合は直前の有効な設定を使い、有効な設定を一度も読めていない場合は何も開きません。
+- 既定設定の作成は起動時に限ります。稼働中に設定ファイルが消えたり壊れたりした場合は、自動起動が保留されます。トレイに理由が表示され、修正保存後の次のコピーで設定が再確認されます。
 - ログには処理結果・理由・コピー元を記録します。コピーした URL とパスは記録しません。旧版のログはそのまま残ります。
 - 設定は `%APPDATA%\clipboard_link_opener\config.json` にあり、URL を開かないようにするなら `open_urls: false` にします。
 
@@ -150,3 +150,8 @@ MIT
 - 実行権限の付いたファイル、`.desktop`・`.sh`・AppImage などは開かず、ファイルマネージャで選択して見せるだけです。
 - NFS・SMB・sshfs などのネットワーク上の場所や FUSE のマウントは、シンボリックリンクの先にあっても、触る前に拒否します。
 - 設定とログは `~/.config/clipboard_link_opener/` にあります。`scripts/install-linux.sh` を実行すると、ログイン時に自動で起動するよう登録されます。
+
+
+### 次の1件だけ開く
+
+トレイで「一時停止」を選び、「次の1件だけ開く（60秒以内）」を選びます。許可されたリンクかファイルを1件開いた時点で一時停止に戻ります。拒否したコピーは数えません。60秒以内に開かなかった場合も一時停止に戻ります。

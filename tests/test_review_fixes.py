@@ -150,7 +150,7 @@ def test_custom_reveal_list_keeps_builtin_protection(env):
 # --- #3 a broken config never widens the policy ------------------------------
 
 
-def test_broken_reload_keeps_last_good_policy(env):
+def test_broken_reload_does_not_widen_permissions(env):
     home, config, _, launched = env
     write(config, {"allowed_roots": ["~/work"], "source_apps": [], "open_urls": False})
     handler = app.Handler(config, home)

@@ -167,7 +167,7 @@ def test_dedup_uses_the_line_and_the_launch_method(env):
     assert launched[2].kind in ("exec", "reveal")
 
 
-def test_missing_config_on_reload_keeps_restrictions_and_recovers(env):
+def test_missing_config_on_reload_blocks_and_recovers(env):
     home, config, launched = env
     source = DEFAULT_SOURCE_APPS[0]
     (home / "private.txt").write_text("x", encoding="utf-8")
@@ -179,7 +179,7 @@ def test_missing_config_on_reload_keeps_restrictions_and_recovers(env):
     handler("~/private.txt", source)
     handler("~/knowledge/a.txt", source)
     assert not config.exists()
-    assert [p.arg for p in launched] == [str(home / "knowledge" / "a.txt")]
+    assert launched == []
     config.write_text('{"open_urls": true}', encoding="utf-8")
     handler("https://example.com", source)
     assert launched[-1].arg == "https://example.com"
@@ -244,3 +244,46 @@ def test_tray_reason_action_with_and_without_notifications(env):
     reason(icon, None)
     assert "見つかりません" in icon.title
     assert "missing.txt" not in icon.title
+
+
+def test_paused_once_and_expiry(env, monkeypatch):
+    home, config, launched = env
+    handler = app.Handler(config, home)
+    handler.toggle_pause()
+    now = 100
+    monkeypatch.setattr(app.time, "monotonic", lambda: now)
+    handler.arm_once()
+    handler("~/knowledge/missing.txt")
+    assert handler.waiting_once()
+    handler("~/knowledge/a.txt")
+    handler("https://example.org")
+    assert len(launched) == 1 and handler.paused.is_set()
+    handler.arm_once()
+    now += 60
+    handler("https://example.com")
+    assert len(launched) == 1 and not handler.waiting_once()
+
+
+def test_invalid_settings_suspend_until_next_save(env, monkeypatch):
+    import os
+    from unittest.mock import Mock
+
+    home, config, launched = env
+    handler = app.Handler(config, home)
+    changed = Mock()
+    handler.on_status_change = changed
+    read = Mock(wraps=app.load_config)
+    monkeypatch.setattr(app, "load_config", read)
+    base = config.stat().st_mtime
+    config.write_text("{")
+    os.utime(config, (base, base + 5))
+    for _ in range(100):
+        handler("~/knowledge/a.txt")
+    assert read.call_count == 1
+    assert "停止" in handler.tray_status() and not launched
+    config.write_text('{"allowed_roots": [], "source_apps": [], "open_urls": true}')
+    os.utime(config, (base, base + 10))
+    handler("~/knowledge/a.txt")
+    handler("https://example.com")
+    assert [plan.arg for plan in launched] == ["https://example.com"]
+    assert read.call_count == 2 and changed.call_count == 2

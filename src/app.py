@@ -6,6 +6,7 @@ import logging
 import os
 import sys
 import threading
+import time
 from functools import partial
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -35,8 +36,7 @@ class Handler:
     """Check the source, normalize text, apply policy, then dedup and launch.
 
     Settings and the Obsidian vault list are reloaded when either file changes.
-    An invalid settings file never widens the policy: the last good one stays,
-    and nothing opens until the first valid one is read.
+    Invalid or missing settings suspend launches until the next valid save.
     """
 
     def __init__(self, config_path: Path, home: Path):
@@ -49,6 +49,9 @@ class Handler:
         self._policy = None
         self._vaults: tuple[Path, ...] = ()
         self.paused = threading.Event()
+        self._launch_lock = threading.Lock()
+        self._once_until = 0.0
+        self.on_status_change = None
         self._reload_if_changed(initial=True)
 
     def _remember(self, category: str) -> None:
@@ -68,9 +71,32 @@ class Handler:
         self._reload_if_changed()
         return self._policy is not None and self._policy.watch_primary
 
+    def toggle_pause(self) -> None:
+        with self._launch_lock:
+            self._once_until = 0.0
+            if self.paused.is_set():
+                self.paused.clear()
+            else:
+                self.paused.set()
+
+    def arm_once(self) -> None:
+        with self._launch_lock:
+            if self.paused.is_set():
+                self._once_until = time.monotonic() + 60
+
+    def waiting_once(self) -> bool:
+        return self.paused.is_set() and time.monotonic() < self._once_until
+
+    def tray_status(self) -> str:
+        if self._policy is None:
+            return "設定を読み込めないため自動起動を停止中"
+        if self.waiting_once():
+            return "次の1件だけ許可中"
+        return "一時停止中" if self.paused.is_set() else "監視中"
+
     def accepts_source(self, source: str | None) -> bool:
         """Check before requesting any clipboard data, and again before use."""
-        if self.paused.is_set():
+        if self.paused.is_set() and not self.waiting_once():
             return False
         self._reload_if_changed()
         if self._policy is None:
@@ -104,16 +130,20 @@ class Handler:
         if plan is None:
             self._remember("起動先が未設定")
             return
-        if not self._dedup.should_fire(plan):
-            self._remember("重複コピー")
-            return
-        try:
-            launch(plan)
-            log.info("%s from %r", decision.action, source)
-        except (OSError, ValueError) as error:
-            # OS errors often include the full file name or signed URL.
-            self._remember("関連アプリの起動失敗")
-            log.warning("launch failed (%s) from %r", type(error).__name__, source)
+        with self._launch_lock:
+            # 参照先の検査中に停止・期限切れになった場合も開かない。
+            if self.paused.is_set() and not self.waiting_once():
+                return
+            if not self._dedup.should_fire(plan):
+                self._remember("重複コピー")
+                return
+            try:
+                launch(plan)
+                self._once_until = 0.0
+                log.info("%s from %r", decision.action, source)
+            except (OSError, ValueError) as error:
+                self._remember("関連アプリの起動失敗")
+                log.warning("launch failed (%s) from %r", type(error).__name__, source)
 
     def _change_key(self) -> tuple:
         return (_mtime_ns(self._config_path), _mtime_ns(obsidian_config_path()))
@@ -122,19 +152,24 @@ class Handler:
         before = self._change_key()
         if before == self._loaded_key:
             return
+        if self._policy is None and self._loaded_key and before[0] == self._loaded_key[0]:
+            # Obsidianの更新だけでは、不正な設定を読み直さない。
+            return
         try:
             policy = load_config(self._config_path, self._home, create=initial)
         except ConfigError as error:
-            kept = "keeping the previous settings" if self._policy else "nothing will open"
-            log.error("invalid settings (%s); %s", error, kept)
+            log.error("invalid settings (%s); nothing will open", error)
+            self._once_until = 0.0
             policy = None
         vaults = load_obsidian_vaults(obsidian_config_path())
-        if policy is not None:
-            self._policy = policy
+        old_valid = self._policy is not None
+        self._policy = policy
         self._vaults = vaults
         # A save during the read leaves the key unrecorded, so the next copy reloads.
         after = self._change_key()
-        self._loaded_key = after if after == before and policy is not None else None
+        self._loaded_key = after if after == before else None
+        if old_valid != (policy is not None) and self.on_status_change:
+            self.on_status_change()
         if policy is not None:
             log.info(
                 "config loaded: roots=%d open_urls=%s sources=%d vaults=%d",
@@ -258,13 +293,10 @@ def run_tray(
         title += f"（{notice}）"
 
     def toggle_pause(icon, _item):
-        if handler.paused.is_set():
-            handler.paused.clear()
-        else:
-            handler.paused.set()
+        handler.toggle_pause()
         paused = handler.paused.is_set()
         icon.icon = make_icon_image(paused)
-        icon.title = f"{title}（一時停止中）" if paused else title
+        icon.title = f"{title}（{handler.tray_status()}）"
         log.info("paused" if paused else "resumed")
 
     def open_file(path: Path):
@@ -292,6 +324,12 @@ def run_tray(
             "直近に開かなかった理由を確認",
             show_reasons,
         ),
+        pystray.MenuItem(
+            lambda _: "次の1件を待機中（最長60秒）" if handler.waiting_once() else "次の1件だけ開く（60秒以内）",
+            lambda _icon, _item: handler.arm_once(),
+            enabled=lambda _: handler.paused.is_set() and not handler.waiting_once(),
+        ),
+        pystray.MenuItem(lambda _: handler.tray_status(), lambda _icon, _item: None, enabled=False),
         pystray.MenuItem("設定ファイルを開く", open_file(config_path)),
         pystray.MenuItem("ログを開く", open_file(log_path)),
         pystray.Menu.SEPARATOR,
@@ -300,8 +338,15 @@ def run_tray(
 
     def new_icon():
         paused = handler.paused.is_set()
-        shown = f"{title}（一時停止中）" if paused else title
-        return pystray.Icon("clipboard_link_opener", make_icon_image(paused), shown, menu)
+        shown = f"{title}（{handler.tray_status()}）"
+        icon = pystray.Icon("clipboard_link_opener", make_icon_image(paused), shown, menu)
+
+        def update_status():
+            if not quitting.is_set():
+                icon.title = f"{title}（{handler.tray_status()}）"
+
+        handler.on_status_change = update_status
+        return icon
 
     if IS_WINDOWS or not uses_x11_tray(pystray):
         new_icon().run()
